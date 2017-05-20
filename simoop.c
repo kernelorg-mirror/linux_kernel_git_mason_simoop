@@ -25,6 +25,8 @@
 #include <locale.h>
 #include <ctype.h>
 #include <limits.h>
+#include <stdint.h>
+#include "xxhash.h"
 
 /* these are part of the histogram accounting */
 #define PLAT_BITS	8
@@ -37,7 +39,9 @@
 #define DIR_LEVEL 64
 
 /* buffer size for reads and writes */
-#define BUF_SIZE 65536
+#define BUF_SIZE (1 * 1024 * 1024)
+
+#define NAME_LEN 256
 
 /*
  * we make a few different kinds of files, these are appended onto the
@@ -68,7 +72,7 @@ static unsigned long write_size = 2 * 1024 * 1024;
 /* -T number of files to read */
 static int rw_threads = 8;
 /* -D number of threads running du */
-static int du_threads = 1;
+static int du_threads = 0;
 /* memory to allocate and use during each task */
 static int thinking_mem = 128 * 1024 * 1024;
 /* should we do a truncate and fsync after every write */
@@ -86,6 +90,8 @@ static int cpu_threads = 24;
 
 /* how long we sleep while processing requests */
 static int sleeptime = 10000;
+
+static uint64_t global_rand_seed = 0x89ABCEF;
 
 /*
  * after warmup_seconds, we reset the counters to get rid of noise from
@@ -159,19 +165,162 @@ struct vmstat_info {
 	struct stats stats[TOTAL_VMSTATS];
 };
 
-static void save_vmstat_rates(struct vmstat_info *vmstat_info)
+#define VERIFY_MAGIC "simoopv1"
+#define VERIFY_MAGIC_LEN 8
+
+/* our verify blocks are pretty small, which allows us to sub-page writes */
+#define VERIFY_ALIGNMENT ((loff_t)1024)
+char pattern_buffer[VERIFY_ALIGNMENT];
+
+struct verify_header {
+	uint64_t crc;
+	/* how many bytes did we crc */
+	uint64_t length;
+	/* starting offset of this block in the file */
+	uint64_t offset;
+	/* seed for recreating the random data */
+	uint64_t rand_seed;
+	uint64_t spare[2];
+	/* VERIFY_MAGIC above (zero filled first) */
+	char magic[VERIFY_MAGIC_LEN];
+};
+
+void *verify_crc_start(struct verify_header *verify_header)
 {
+	return &verify_header->length;
+}
+
+unsigned long verify_crc_offset(void)
+{
+	struct verify_header *verify_header = NULL;
+	return (unsigned long)(&verify_header->length);
+}
+
+static uint64_t __calc_crc(void *xxhash_state,
+			   struct verify_header *verify_header)
+{
+	int ret;
+
+	ret = XXH32_resetState(xxhash_state, verify_header->rand_seed);
+	if (ret) {
+		fprintf(stderr, "error %d during XXH32_resetState\n", ret);
+		exit(1);
+	}
+
+	ret = XXH32_update(xxhash_state, verify_crc_start(verify_header),
+			   verify_header->length - verify_crc_offset());
+	if (ret) {
+		fprintf(stderr, "error %d from XXH32_update\n", ret);
+		exit(1);
+	}
+
+	return XXH32_intermediateDigest(xxhash_state);
+}
+
+static void init_pattern_buffer(char *buffer, uint64_t seed)
+{
+	char pattern[128];
 	int i;
-	for (i = 0; i < TOTAL_VMSTATS; i++) {
-		vmstat_info->last_rate[i] = vmstat_info->rate[i];
+	int this_copy;
+	int length = VERIFY_ALIGNMENT;
+	char *p = buffer;
+
+	srand(seed);
+	for (i = 0; i < 128; i++)
+		pattern[i] = rand();
+
+	while(length > 0) {
+		if (length > 128)
+			this_copy = 128;
+		else
+			this_copy = length;
+		memcpy(p, pattern, this_copy);
+		p += this_copy;
+		length -= this_copy;
 	}
 }
 
-static void save_instant_vmstat_rates(struct vmstat_info *vmstat_info)
+static void crc_block(void *xxhash_state, char *block, uint64_t offset,
+		      uint64_t length, uint64_t rand_seed)
 {
+	struct verify_header *verify_header = (struct verify_header *)block;
+
+	if (length < sizeof(*verify_header)) {
+		fprintf(stderr, "blocksize too small for crc header\n");
+		exit(1);
+	}
+
+	memset(verify_header, 0, sizeof(*verify_header));
+	verify_header->length = length;
+	verify_header->offset = offset;
+	verify_header->rand_seed = rand_seed;
+	strncpy(verify_header->magic, VERIFY_MAGIC, VERIFY_MAGIC_LEN);
+	verify_header->crc = __calc_crc(xxhash_state, verify_header);
+
+}
+
+static loff_t verify_align(loff_t value)
+{
+	return (value / VERIFY_ALIGNMENT) * VERIFY_ALIGNMENT;
+}
+
+static loff_t verify_align_up(loff_t value)
+{
+
+	value += VERIFY_ALIGNMENT - 1;
+	return verify_align(value);
+}
+
+static void dump_bad_block(char *block, uint64_t offset)
+{
+	struct verify_header *verify_header = (struct verify_header *)block;
+	uint64_t seed = verify_header->rand_seed;
+	char *tmp = malloc(VERIFY_ALIGNMENT);
 	int i;
-	for (i = 0; i < TOTAL_VMSTATS; i++) {
-		vmstat_info->instant_rate[i] = vmstat_info->rate[i];
+
+	if (!tmp) {
+		fprintf(stderr, "malloc failed\n");
+		exit(1);
+	}
+
+	init_pattern_buffer(tmp, seed);
+	memcpy(tmp, verify_header, sizeof(*verify_header));
+	for (i = 0; i < VERIFY_ALIGNMENT; i++) {
+		if (tmp[i] != block[i]) {
+			fprintf(stderr, "bad_block offset %lu (index %d) found 0x%x wanted 0x%x\n",
+				offset + i, i, block[i], tmp[i]);
+			break;
+		}
+	}
+	free(tmp);
+}
+
+static void check_block_headers(void *xxhash_state, char *filename,
+				char *block, uint64_t offset, uint64_t length)
+{
+	struct verify_header *verify_header = (struct verify_header *)block;
+	uint64_t crc;
+
+	if (strncmp(verify_header->magic, VERIFY_MAGIC, VERIFY_MAGIC_LEN)) {
+		fprintf(stderr, "bad magic file %s offset %lu\n", filename, offset);
+		exit(1);
+	}
+	if (verify_header->offset != offset) {
+		fprintf(stderr, "bad offset file %s offset %lu found %lu\n",
+			filename, offset, verify_header->offset);
+		exit(1);
+	}
+	if (verify_header->length != length) {
+		fprintf(stderr, "bad buffer length file %s length %lu found %lu\n",
+			filename, length, verify_header->length);
+		exit(1);
+	}
+	crc = __calc_crc(xxhash_state, verify_header);
+	if (crc != verify_header->crc) {
+		fprintf(stderr, "bad crc file %s crc %lx found %lx\n",
+			filename, crc, verify_header->crc);
+		dump_bad_block(block, offset);
+		exit(1);
 	}
 }
 
@@ -259,7 +408,7 @@ unsigned long long parse_size(char *s)
 	return ret;
 }
 
-char *option_string = "t:s:C:c:r:n:f:FR:T:m:W:M:w:i:D:oa";
+char *option_string = "t:s:C:c:r:n:f:FR:T:m:W:M:w:i:D:oaI";
 static struct option long_options[] = {
 	{"appendmode", required_argument, 0, 'a'},
 	{"mmapsize", required_argument, 0, 'M'},
@@ -362,15 +511,18 @@ static void parse_options(int ac, char **av)
 			break;
 		case 'f':
 			file_size = parse_size(optarg);
+			file_size = verify_align_up(file_size);
 			break;
 		case 'n':
 			num_files = atoi(optarg);
 			break;
 		case 'R':
 			read_size = parse_size(optarg);
+			read_size = verify_align_up(read_size);
 			break;
 		case 'W':
 			write_size = parse_size(optarg);
+			write_size = verify_align_up(write_size);
 			break;
 		case 'T':
 			rw_threads = atoi(optarg);
@@ -657,15 +809,15 @@ static void usec_spin(unsigned long spin_time)
  */
 static void make_one_dir(char *path, int a, int b)
 {
-	char subdir[256];
+	char subdir[NAME_LEN];
 	int ret;
 
 	if (b >= 0)
-		ret = snprintf(subdir, 256, "%s/%d/%d", path, a, b);
+		ret = snprintf(subdir, NAME_LEN, "%s/%d/%d", path, a, b);
 	else
-		ret = snprintf(subdir, 256, "%s/%d", path, a);
+		ret = snprintf(subdir, NAME_LEN, "%s/%d", path, a);
 
-	if (ret >= 256 || ret < 0) {
+	if (ret >= NAME_LEN || ret < 0) {
 		perror("file name too long\n");
 		exit(1);
 	}
@@ -705,11 +857,11 @@ static void join_path(char *name, char *path, int seq, char *postfix)
 	b = (seq / DIR_LEVEL) % DIR_LEVEL;
 
 	if (postfix)
-		ret = snprintf(name, 256, "%s/%d/%d/%d-%s", path, a, b, seq, postfix);
+		ret = snprintf(name, NAME_LEN, "%s/%d/%d/%d-%s", path, a, b, seq, postfix);
 	else
-		ret = snprintf(name, 256, "%s/%d/%d/%d", path, a, b, seq);
+		ret = snprintf(name, NAME_LEN, "%s/%d/%d/%d", path, a, b, seq);
 
-	if (ret >= 256 || ret < 0) {
+	if (ret >= NAME_LEN || ret < 0) {
 		perror("file name too long\n");
 		exit(1);
 	}
@@ -718,7 +870,7 @@ static void join_path(char *name, char *path, int seq, char *postfix)
 /* unlink working files not part of the main dataset for a given filename. */
 static void unlink_extra(char *path, int seq)
 {
-	char name[256];
+	char name[NAME_LEN];
 	int ret;
 
 	join_path(name, path, seq, RESULT_FILE);
@@ -739,7 +891,7 @@ static void unlink_extra(char *path, int seq)
 static int open_path(char *path, int seq, char *postfix, int flags)
 {
 	int fd;
-	char name[256];
+	char name[NAME_LEN];
 
 	join_path(name, path, seq, postfix);
 	fd = open(name, O_RDWR | O_CREAT | flags, 0600);
@@ -750,7 +902,7 @@ static int open_path(char *path, int seq, char *postfix, int flags)
 	return fd;
 }
 
-static int randomize_size(int sz)
+static loff_t randomize_size(int sz)
 {
 	if (!oddsizes)
 		return sz;
@@ -758,14 +910,95 @@ static int randomize_size(int sz)
 	return rand() % sz;
 }
 
+static void write_pattern(int fd, void *xxhash_state, char *buf,
+			  int buffer_len, loff_t start, off_t length)
+{
+	ssize_t ret;
+	loff_t aligned_start;
+	char *p;
+	ssize_t this_write;
+	ssize_t cur_len;
+
+	/* round down the start */
+	aligned_start = verify_align(start);
+	length += start - aligned_start;
+
+	/* round up the length */
+	length = verify_align_up(length);
+
+	while (length > 0) {
+		if (length > buffer_len)
+			this_write = buffer_len;
+		else
+			this_write = length;
+
+		/* fill the buffer with the pattern and headers */
+		cur_len = 0;
+		p = buf;
+		while (cur_len < this_write) {
+			memcpy(p, pattern_buffer, VERIFY_ALIGNMENT);
+			crc_block(xxhash_state, p, aligned_start + cur_len,
+				  VERIFY_ALIGNMENT, global_rand_seed);
+			cur_len += VERIFY_ALIGNMENT;
+			p += VERIFY_ALIGNMENT;
+		}
+
+		ret = pwrite(fd, buf, this_write, aligned_start);
+		if (ret != this_write) {
+			perror("pwrite");
+			exit(1);
+		}
+		aligned_start += this_write;
+		length -= this_write;
+	}
+}
+
+static void read_and_crc(int fd, char *filename,
+			 void **xxhash_state, char *buf,
+			 int buffer_len, loff_t start, off_t length)
+{
+	ssize_t ret;
+	loff_t aligned_start;
+	char *p;
+	ssize_t this_read;
+	ssize_t cur_len;
+
+	aligned_start = verify_align(start);
+	length += start - aligned_start;
+	length = verify_align_up(length);
+
+	while (length > 0) {
+		if (length > buffer_len)
+			this_read = buffer_len;
+		else
+			this_read = length;
+		ret = pread(fd, buf, this_read, aligned_start);
+		if (ret != this_read) {
+			perror("pread");
+			exit(1);
+		}
+		p = buf;
+		cur_len = 0;
+		while (cur_len < this_read) {
+			check_block_headers(xxhash_state, filename,
+					    p, aligned_start + cur_len,
+					    VERIFY_ALIGNMENT);
+			cur_len += VERIFY_ALIGNMENT;
+			p += VERIFY_ALIGNMENT;
+		}
+		aligned_start += this_read;
+		length -= this_read;
+	}
+}
+
 /* helper for startup, do initial writes to a given fd */
-static void fill_one_file(int fd)
+static void fill_one_file(int fd, void *xxhash_state)
 {
 	struct stat st;
 	int ret;
-	unsigned long long cur_size;
+	loff_t cur_size;
 	char *buf;
-	unsigned long long this_size = randomize_size(file_size);
+	loff_t this_size = randomize_size(file_size);
 
 	ret = fstat(fd, &st);
 	if (ret < 0) {
@@ -774,41 +1007,16 @@ static void fill_one_file(int fd)
 	}
 	cur_size = st.st_size;
 
-	if (append_mode && oddsizes && this_size > 4096 && rand() % 2) {
-		this_size = this_size % 4096;
-	}
-
-	if (cur_size >= this_size) {
-		if (append_mode) {
-			ftruncate(fd, this_size);
-		}
+	if (cur_size >= this_size)
 		return;
-	}
 
-	buf = malloc(BUF_SIZE);
-	if (!buf) {
-		perror("malloc");
+	ret = posix_memalign((void **)(&buf), getpagesize(), BUF_SIZE);
+	if (ret) {
+		perror("posix_memalign");
 		exit(1);
 	}
 
-	memset(buf, 'a', BUF_SIZE);
-	while (cur_size < this_size) {
-		int this_write = this_size - cur_size;
-
-		if (this_write > BUF_SIZE)
-			this_write = BUF_SIZE;
-
-		ret = write(fd, buf, this_write);
-		if (ret < 0) {
-			perror("write");
-			exit(1);
-		}
-		if (ret < this_write) {
-			fprintf(stderr, "short write\n");
-			exit(1);
-		}
-		cur_size += ret;
-	}
+	write_pattern(fd, xxhash_state, buf, BUF_SIZE, cur_size, this_size - cur_size);
 	free(buf);
 }
 
@@ -880,32 +1088,34 @@ static void read_from_file(char *path, int seq, char *buf)
 	int fd;
 	int ret;
 	int i;
-	unsigned long read_bytes = read_size;
-	unsigned long long offset;
+	off_t offset;
+	ssize_t read_bytes = read_size;
+	struct stat st;
+	void *xxhash_state = XXH32_init(global_rand_seed);
+	char name[NAME_LEN];
 
-	if (read_bytes > file_size)
-		read_bytes = file_size;
-
-	/* pick a random MB starting point */
-	offset = rand() % (file_size / (1024 * 1024));
-	offset *= 1024 * 1024;
-	if (offset + read_bytes > file_size)
-		offset = file_size - read_bytes;
+	join_path(name, path, seq, DATA_FILE);
 
 	fd = open_path(path, seq, DATA_FILE, 0);
 
-	while (read_bytes > 0) {
-		ret = pread(fd, buf, BUF_SIZE, offset);
-		if (ret == 0)
-			break;
-		if (ret < 0) {
-			fprintf(stderr, "bad read %s seq %d ret %d offset %Lu\n", path, seq, ret, offset);
-			perror("read");
-			exit(1);
-		}
-		offset += ret;
-		read_bytes -= ret;
+	ret = fstat(fd, &st);
+	if (ret < 0) {
+		perror("stat");
+		exit(1);
 	}
+
+	offset = rand() % 100;
+	offset = (offset * st.st_size) / 100;
+	offset = verify_align(offset);
+
+	/* we are too big? */
+	if (offset + read_bytes > st.st_size)
+		offset = 0;
+	if (offset + read_bytes > st.st_size)
+		read_bytes = verify_align(st.st_size);
+
+	read_and_crc(fd, name, xxhash_state, buf, read_bytes, offset,
+		     read_bytes);
 
 	/* if we don't have writers making dirty inodes, make some here */
 	if (!write_size) {
@@ -913,46 +1123,33 @@ static void read_from_file(char *path, int seq, char *buf)
 			dirty_an_inode(path);
 	}
 	close(fd);
+	XXH32_digest(xxhash_state);
 }
 
 /* creates a temp file in one of the subdirs and sends down write_bytes to it */
 static void write_to_file(char *path, int seq, char *buf)
 {
 	int fd;
-	int ret;
 	int i;
 	int write_bytes = randomize_size(write_size);
-	unsigned long long offset = 0;
+	loff_t offset;
+	void *xxhash_state = XXH32_init(global_rand_seed);
 
-	if (append_mode)
+	if (append_mode) {
 		fd = open_path(path, seq, DATA_FILE, O_APPEND);
-	else
-		fd = open_path(path, seq, RESULT_FILE, 0);
-
-	if (oddsizes && write_bytes > 4096)
-		write_bytes = write_bytes % 4096;
-
-	while (write_bytes > 0) {
-		int this_write = write_bytes;
-		if (this_write > BUF_SIZE)
-			this_write = BUF_SIZE;
-
-		ret = write(fd, buf, this_write);
-		if (ret == 0)
-			break;
-		if (ret < 0) {
-			fprintf(stderr, "bad write %s seq %d ret %d offset %Lu\n", path, seq, ret, offset);
-			perror("write");
+		offset = lseek(fd, 0, SEEK_CUR);
+		if (offset < 0) {
+			perror("lseek");
 			exit(1);
 		}
-		offset += ret;
-		write_bytes -= ret;
+	} else {
+		fd = open_path(path, seq, RESULT_FILE, 0);
+		offset = 0;
 	}
-	if (funksync) {
-		fsync(fd);
-		ftruncate(fd, 0);
-		fsync(fd);
-	}
+
+	write_pattern(fd, xxhash_state, buf, write_bytes, offset, write_bytes);
+	XXH32_digest(xxhash_state);
+
 	close(fd);
 
 	/* make some dirty inodes */
@@ -970,15 +1167,19 @@ static void make_files(char *path)
 {
 	unsigned long seq;
 	int fd;
+	void *xxhash_state = XXH32_init(global_rand_seed);
 
 	for (seq = 0; seq < num_files; seq++) {
 		fd = open_path(path, seq, DATA_FILE, O_APPEND);
-		fill_one_file(fd);
+		fill_one_file(fd, xxhash_state);
 		close(fd);
 
 		/* cleanup from the last run */
 		unlink_extra(path, seq);
 	}
+
+	/* just to free the state */
+	XXH32_digest(xxhash_state);
 }
 
 void *filler_thread(void *arg)
@@ -1083,14 +1284,15 @@ void *worker_thread(void *arg)
 	struct timeval now;
 	struct timeval start;
 	struct thread_data *td = arg;
-	char *read_buf;
-	char *write_buf;
+	char *read_buf = NULL;
+	char *write_buf = NULL;
 	char *mem = NULL;
 	pthread_t *read_tids;
 	pthread_t *write_tids;
 	char *mmap_ptr;
-	int i;
 	int warmup_zerod = 0;
+	int i;
+	int ret;
 
 	read_tids = malloc(sizeof(*read_tids) * rw_threads);
 	write_tids = malloc(sizeof(*write_tids) * rw_threads);
@@ -1111,10 +1313,10 @@ void *worker_thread(void *arg)
 			memset(td->stats, 0, sizeof(*td->stats) * TOTAL_STATS);
 			warmup_zerod = 1;
 		}
-		read_buf = malloc(rw_threads * read_size);
-		write_buf = malloc(rw_threads * write_size);
+		ret = posix_memalign((void **)(&read_buf), getpagesize(), rw_threads * read_size);
+		ret |= posix_memalign((void **)(&write_buf), getpagesize(), rw_threads * write_size);
 
-		if (!read_buf || !write_buf) {
+		if (ret) {
 			perror("allocation");
 			exit(1);
 		}
@@ -1215,6 +1417,22 @@ static void *cpu_thread(void *arg)
 		usleep(1);
 	}
 	return NULL;
+}
+
+static void save_vmstat_rates(struct vmstat_info *vmstat_info)
+{
+	int i;
+	for (i = 0; i < TOTAL_VMSTATS; i++) {
+		vmstat_info->last_rate[i] = vmstat_info->rate[i];
+	}
+}
+
+static void save_instant_vmstat_rates(struct vmstat_info *vmstat_info)
+{
+	int i;
+	for (i = 0; i < TOTAL_VMSTATS; i++) {
+		vmstat_info->instant_rate[i] = vmstat_info->rate[i];
+	}
 }
 
 /*
@@ -1440,6 +1658,8 @@ int main(int ac, char **av)
 
 	if (du_threads > total_paths)
 		du_threads = total_paths;
+
+	init_pattern_buffer(pattern_buffer, global_rand_seed);
 
 	/* du threads might be zero */
 	du_tids = calloc(du_threads + 1, sizeof(pthread_t));
