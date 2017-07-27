@@ -1326,7 +1326,6 @@ static void write_to_file(char *path, int seq, char *buf)
 		     write_bytes * 4);
 
 	XXH32_digest(xxhash_state);
-	close(fd);
 
 	/* make some dirty inodes */
 	if (!append_mode) {
@@ -1336,6 +1335,7 @@ static void write_to_file(char *path, int seq, char *buf)
 		/* delete some files */
 		ftruncate(fd, 0);
 	}
+	close(fd);
 }
 
 /* make all the worker files under a main path */
