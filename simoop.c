@@ -1299,6 +1299,7 @@ static void write_to_file(char *path, int seq, char *buf)
 {
 	int fd;
 	int i;
+	int ret;
 	int write_bytes = randomize_size(write_size);
 	loff_t offset;
 	void *xxhash_state = XXH32_init(global_rand_seed);
@@ -1334,6 +1335,18 @@ static void write_to_file(char *path, int seq, char *buf)
 	} else if (rand() % 10 == 0) {
 		/* delete some files */
 		ftruncate(fd, 0);
+	}
+
+	/*
+	 * lets create some churn of inodes coming in and out and abuse
+	 * the orphan code while we're here
+	 */
+	if (rand() % 5 == 0) {
+		ret = unlink(name);
+		if (ret < 0 && errno != ENOENT) {
+			perror("unlink");
+			exit(1);
+		}
 	}
 	close(fd);
 }
