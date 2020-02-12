@@ -226,6 +226,9 @@ static uint64_t __calc_crc(void *xxhash_state,
 {
 	int ret;
 
+	if (ignore_crcs)
+		return 0;
+
 	ret = XXH32_resetState(xxhash_state, verify_header->rand_seed);
 	if (ret) {
 		fprintf(stderr, "error %d during XXH32_resetState\n", ret);
