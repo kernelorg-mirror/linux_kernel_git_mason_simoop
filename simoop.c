@@ -1010,10 +1010,15 @@ static int open_path(char *path, int seq, char *postfix, int flags)
 
 static loff_t randomize_size(loff_t sz)
 {
+	loff_t val;
 	if (!oddsizes)
 		return sz;
 
-	return rand() % sz;
+	val = rand() % sz;
+	if (val == 0)
+		val = sz;
+
+	return val;
 }
 
 static void maybe_fsync(int fd)
