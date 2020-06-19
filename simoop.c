@@ -1798,8 +1798,8 @@ static void collect_stats(struct stats *dest, struct thread_data *worker_threads
 	for (i = 0; i < TOTAL_STATS; i++) {
 		unsigned int p50 = 0, p95 = 0, p99 = 0;
 		calc_p99(&dest[i], &p50, &p95, &p99);
-		printf("%s usec: (p50: %'d) (p95: %'d) (p99: %'d)\n",
-		       stat_labels[i], p50, p95, p99);
+		printf("%s usec: (p50: %'d) (p95: %'d) (p99: %'d) (max: %'d)\n",
+		       stat_labels[i], p50, p95, p99, dest[i].max);
 	}
 }
 
