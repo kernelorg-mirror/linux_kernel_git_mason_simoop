@@ -259,9 +259,9 @@ static void init_pattern_buffer(char *buffer, uint64_t seed)
 	int this_copy;
 	int length = VERIFY_ALIGNMENT;
 	char *p = buffer;
+	unsigned int randr_seed = seed;
 
-	srand(seed);
-	pattern[0] = rand();
+	pattern[0] = rand_r(&randr_seed);
 	for (i = 1; i < 128; i++) {
 		/*
 		 * we originally used data here, but this is easier for
@@ -1264,6 +1264,9 @@ static void fill_one_file(int fd, void *xxhash_state, char *buf, size_t buf_size
 		exit(1);
 	}
 	cur_size = st.st_size;
+
+	if (oddsizes && cur_size != 0)
+		return;
 
 	if (cur_size >= this_size) {
 		ftruncate(fd, this_size);
