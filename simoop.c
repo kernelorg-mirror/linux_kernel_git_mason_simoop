@@ -1929,7 +1929,7 @@ static void sleep_for_runtime(struct thread_data *worker_threads_mem)
 	save_vmstat_rates(&vmstat_info);
 	save_instant_vmstat_rates(&vmstat_info);
 
-	if (interval_seconds > runtime)
+	if (interval_seconds > runtime && runtime > 0)
 		interval_seconds = runtime;
 
 	while(!stopping) {
